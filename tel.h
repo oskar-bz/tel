@@ -21,6 +21,9 @@ typedef double f64;
 #define reinterpret(type, val) (*(type *)&val)
 #define advance_ptr(ptr, by) (__typeof__(ptr))((u8*)ptr + by)
 #define for_to(i, to) for (s32 i = 0; i < to; ++i)
+#define todo() printf("%s:%d ERROR Not implemented yet!\n", __FILE__, __LINE__)
+#define unreachable() printf("%s:%d ERROR Unreachable!\n", __FILE__, __LINE__) 
+
 
 /* === ARENAS === */
 typedef struct Allocator Allocator;
@@ -33,10 +36,13 @@ typedef struct HashmapEntry HashmapEntry;
 typedef struct TelString TelString;
 
 typedef struct TelObj TelObj;
-typedef enum TelType TelType;
 typedef struct TelCtx TelCtx;
 typedef struct TelScope TelScope;
+typedef struct TelFunc TelFunc;
+typedef TelObj* (*TelCFunc)(TelCtx* ctx, TelObj* args, u32 argc);
+typedef struct TelCFuncTable TelCFuncTable;
 typedef enum TelStatus TelStatus;
+typedef enum TelType TelType;
 
 struct ArenaMarker {
   ArenaMarker* prev;
@@ -141,11 +147,21 @@ enum TelStatus {
   TEL_ERR_EMPTY_LIT,
   TEL_ERR_EXPECTED_RPAREN,
   TEL_ERR_REFCOUNT_OVERFLOW,
+  TEL_ERR_NOT_CALLABLE,
+  TEL_ERR_NOT_ENOUGH_ARGUMENTS,
+  TEL_ERR_WRONG_TYPE,
+  TEL_ERR_WRONG_ARITY,
 };
 
 struct TelScope {
   Hashmap vars;
   TelScope* upper;
+};
+
+struct TelCFuncTable {
+  char* key;
+  TelCFunc func;
+  u64 len;
 };
 
 struct TelCtx {
@@ -172,16 +188,18 @@ enum TelType {
   TEL_STRING,
   TEL_SYMBOL,
   TEL_KEYWORD,
-  TEL_CFUNC,
-  TEL_FUNC,
   TEL_MAP,
+  TEL_FUNC, // 0b110
+  TEL_CFUNC, // 0b111
 };
 
 struct TelFunc {
+  TelObj* body;
   u32 argc;
-  
+  u32 arg_names[]; 
 };
 
+  
 struct TelObj {
   union {
     struct {
@@ -242,7 +260,7 @@ inline bool tel_retain(TelCtx* ctx, TelObj* obj) {
   }
 
   refcount += 1;
-  obj->car = (obj->car&0xFF | refcount);
+  obj->car = obj->car | (refcount&0xFF);
   return true;
 }
 
@@ -254,3 +272,8 @@ inline void tel_release(TelCtx* ctx, TelObj* obj) {
   }
 }
 
+// === STD ===
+TelObj* tel_add(TelCtx* ctx, TelObj* args, u32 argc);
+TelObj* tel_sub(TelCtx* ctx, TelObj* args, u32 argc);
+TelObj* tel_mul(TelCtx* ctx, TelObj* args, u32 argc);
+TelObj* tel_div(TelCtx* ctx, TelObj* args, u32 argc);

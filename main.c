@@ -36,6 +36,13 @@ int main(int argc, char** argv) {
     return -1;
   }
   TelString* serialized = tel_serialize(&ctx, program);  
-  printf("%s\n", serialized->data);
+  printf("SERIALIZED INPUT: %s\n", serialized->data);
+  TelObj* v = tel_eval(&ctx, program);
+  if (ctx.status != TEL_OK || program == null) {
+    printf("ERROR (%d): %s at %d:%d\n", ctx.status, ctx.err_msg->data, ctx.errline, ctx.errcol);
+    return -1;
+  }
+  serialized = tel_serialize(&ctx, v);
+  printf("EVAL: %s\n", serialized->data);
   return 0;
 }

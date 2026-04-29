@@ -265,6 +265,17 @@ void hm_unsets(Hashmap *hm, char *key, u32 len) {
 /* === TEL === */
 
 // CONSTANTS
+const char* teltype_strings[] = {
+  "TEL_PAIR",
+  "TEL_DOUBLE",
+  "TEL_STRING",
+  "TEL_SYMBOL",
+  "TEL_KEYWORD",
+  "TEL_MAP",
+  "TEL_FUNC", 
+  "TEL_CFUNC", 
+};
+
 const u32 TRUE_HASH = 877800319;
 const u32 FALSE_HASH = 3009635720;
 const u32 NIL_HASH = 1696652164;
@@ -281,34 +292,6 @@ void _tel_error(TelCtx *ctx, const char *file, u32 line, u32 col,
   va_start(args, format);
   vsnprintf(ctx->err_msg->data, TEL_ERRMSG_LEN, format, args);
   ctx->status = kind;
-}
-
-TelCtx tel_init(Allocator *a, u32 pa_amount) {
-  if (pa_amount == 0)
-    pa_amount = TEL_DEFAULT_PA_AMOUNT;
-  TelCtx result = {0};
-  result.curline = 1;
-  result.curcol = 1;
-
-  result.arena = arena_make(a, MiB(2));
-  if (result.arena.alloc == null) {
-    tel_error_internal(&result, TEL_ERR_OUT_OF_MEM,
-                       "Failed to allocate arena.");
-    return result;
-  }
-
-  result.true_obj = (TelObj *)tel_alloc(&result.arena, sizeof(TelObj));
-  tel_settype(result.true_obj, TEL_SYMBOL);
-  result.false_obj = (TelObj *)tel_alloc(&result.arena, sizeof(TelObj));
-  tel_settype(result.false_obj, TEL_SYMBOL);
-  result.nil_obj = (TelObj *)tel_alloc(&result.arena, sizeof(TelObj));
-  tel_settype(result.nil_obj, TEL_SYMBOL);
-
-  result.pa = pa_make(&result.arena, sizeof(TelObj), pa_amount);
-  result.status = TEL_OK;
-  result.err_msg = telstring_make(&result.arena, TEL_ERRMSG_LEN);
-  result.hash_to_string = hm_make(a, sizeof(TelString *), 100);
-  return result;
 }
 
 #define cur() (*ctx->cur)
@@ -629,7 +612,6 @@ static TelObj *parse_list(TelCtx *ctx) {
   }
 
   if (cur() == ')') {
-    advance(ctx);
     return ctx->nil_obj;
   }
 
@@ -646,7 +628,6 @@ static TelObj *parse_list(TelCtx *ctx) {
     return null;
   }
   if (cur() == ')') {
-    advance(ctx);
     return last;
   }
 
@@ -716,7 +697,138 @@ TelObj *tel_parse(TelCtx *ctx, TelString *str) {
   return _tel_parse(ctx);
 }
 
-TelObj *tel_eval(TelCtx *ctx, TelObj *program) { return null; }
+static void scope_push(TelCtx* ctx) {
+  TelScope* s = malloc(sizeof(TelScope));
+  s->upper = ctx->cur_env; ctx->cur_env = s;
+  s->vars = hm_make(&ctx->arena, sizeof(TelObj*), 20);
+}
+
+static void scope_pop(TelCtx* ctx) {
+  TelScope* old = ctx->cur_env;
+  hm_destroy(&old->vars);
+  ctx->cur_env = old->upper;
+  free(old);
+}
+
+// returns true on redefinition
+bool scope_set(TelCtx* ctx, u64 key, TelObj* val) {
+  bool result = hm_get(&ctx->cur_env->vars, key) != null;
+  
+  TelObj** p = (TelObj**)hm_set(&ctx->cur_env->vars, key);
+  *p = val;
+  return result;
+}
+
+bool scope_sets(TelCtx* ctx, TelString* str, TelObj* val) {
+  bool result = hm_gets(&ctx->cur_env->vars, str->data, str->len) != null;
+  
+  TelObj** p = (TelObj**)hm_sets(&ctx->cur_env->vars, str->data, str->len);
+  *p = val;
+  return result;
+}
+
+bool scope_setcs(TelCtx* ctx, char* str, u32 len, TelObj* val) {
+  bool result = hm_gets(&ctx->cur_env->vars, str, len) != null;
+  
+  TelObj** p = (TelObj**)hm_sets(&ctx->cur_env->vars, str, len);
+  *p = val;
+  return result;
+}
+
+TelObj* scope_get(TelCtx* ctx, u64 key) {
+  TelScope* cur = ctx->cur_env;
+  do {
+    TelObj* result = (TelObj*)hm_get(&ctx->cur_env->vars, key);
+    return result;
+    
+    cur = cur->upper;
+  } while (cur);
+  return ctx->nil_obj;
+}
+
+TelObj* scope_gets(TelCtx* ctx, TelString* key) {
+  TelScope* cur = ctx->cur_env;
+  do {
+    TelObj* result = (TelObj*)hm_gets(&ctx->cur_env->vars, key->data, key->len);
+    return result;
+    
+    cur = cur->upper;
+  } while (cur);
+  return ctx->nil_obj;
+}
+
+static TelObj* eval_args(TelCtx* ctx, TelObj* args, u32* _argc) {
+  if (args == ctx->nil_obj) return ctx->nil_obj;
+  TelObj* start = tel_eval(ctx, tel_car(args));  
+  TelObj* last = start;
+  TelObj* cur = tel_cdr(args);
+  u32 narg = 1;
+  while (cur != ctx->nil_obj) {
+    TelObj* v = tel_eval(ctx, tel_car(cur));
+    last = tel_cons(ctx, last, v);
+    cur = tel_cdr(cur);
+    narg++;
+  }
+  if (_argc) *_argc = narg;
+  return start;  
+}
+
+TelObj *tel_eval(TelCtx *ctx, TelObj *program) {
+  if (!program || program == ctx->nil_obj) return ctx->nil_obj;
+  switch (tel_gettype(program)) {
+    case TEL_DOUBLE:
+    case TEL_STRING:
+    case TEL_KEYWORD:
+    case TEL_MAP:
+    case TEL_FUNC:
+    case TEL_CFUNC:
+      return program;
+      
+    case TEL_SYMBOL: 
+      return scope_get(ctx, program->val.as.hash);
+      
+    case TEL_PAIR: {
+        // first, evaluate args
+        TelObj* fn = tel_car(program);
+        u32 argc = 0;
+        TelObj* args = eval_args(ctx, tel_cdr(program), &argc);
+        
+        // evaluate callable
+        fn = tel_eval(ctx, fn);
+        TelType callable_type = tel_gettype(fn);
+        if (callable_type < TEL_FUNC) {
+          tel_errorf(ctx, TEL_ERR_NOT_CALLABLE, "Expr of type %s is not callable.\n", teltype_strings[tel_gettype(fn)]);
+          return ctx->nil_obj;
+        }
+        
+        if (callable_type == TEL_FUNC) {
+          // new stack-frame (or how its called)
+          scope_push(ctx);
+          TelFunc* f = (TelFunc*)tel_car(fn);
+          // push args
+          for_to(i, f->argc) {
+            if (args == ctx->nil_obj) {
+              tel_errorf(ctx, TEL_ERR_NOT_ENOUGH_ARGUMENTS, "Not enough arguments provided. Expected %d, got %d\n", f->argc, i);
+              return ctx->nil_obj;
+            }
+            scope_set(ctx, f->arg_names[i], tel_car(args));
+            args = tel_cdr(args);
+          }
+
+          // evaluate body
+          TelObj* result = tel_eval(ctx, f->body);
+          scope_pop(ctx);
+          return result;
+        }
+        else if (callable_type == TEL_CFUNC) {
+          printf("CFUC!");
+          TelCFunc cfn = (TelCFunc)tel_car(fn);
+          return cfn(ctx, args, argc);
+        }
+    } break;
+  }
+  return ctx->nil_obj;
+}
 
 TelObj *tel_run(TelCtx *ctx, TelString *str) {
   TelObj *program = tel_parse(ctx, str);
@@ -894,3 +1006,54 @@ TelObj *tel_cons(TelCtx *ctx, TelObj *car, TelObj *cdr) {
   tel_setcdr(result, cdr);
   return result;
 }
+
+void tel_register_cfunc(TelCtx* ctx, char* key, u32 len, TelCFunc fn) {
+  TelObj* f = telobj_make(ctx, TEL_CFUNC);
+  tel_setcar(f, (TelObj*)fn);
+  scope_setcs(ctx, key, len, f);
+}
+
+TelCtx tel_init(Allocator *a, u32 pa_amount) {
+  if (pa_amount == 0)
+    pa_amount = TEL_DEFAULT_PA_AMOUNT;
+  TelCtx result = {0};
+  result.curline = 1;
+  result.curcol = 1;
+
+  result.arena = arena_make(a, MiB(2));
+  if (result.arena.alloc == null) {
+    tel_error_internal(&result, TEL_ERR_OUT_OF_MEM,
+                       "Failed to allocate arena.");
+    return result;
+  }
+
+  result.true_obj = (TelObj *)tel_alloc(&result.arena, sizeof(TelObj));
+  tel_settype(result.true_obj, TEL_SYMBOL);
+  result.false_obj = (TelObj *)tel_alloc(&result.arena, sizeof(TelObj));
+  tel_settype(result.false_obj, TEL_SYMBOL);
+  result.nil_obj = (TelObj *)tel_alloc(&result.arena, sizeof(TelObj));
+  tel_settype(result.nil_obj, TEL_SYMBOL);
+
+  result.pa = pa_make(&result.arena, sizeof(TelObj), pa_amount);
+  result.status = TEL_OK;
+  result.err_msg = telstring_make(&result.arena, TEL_ERRMSG_LEN);
+  result.hash_to_string = hm_make(a, sizeof(TelString *), 100);
+
+  // reserve some standard functions
+  scope_push(&result);
+  const int CFNS_SIZE = 4;
+  TelCFuncTable fns[CFNS_SIZE] = {
+    {.func = tel_add, .key = "+", .len=1},
+    {.func = tel_sub, .key = "-", .len=1},
+    {.func = tel_mul, .key = "*", .len=1},
+    {.func = tel_div, .key = "/", .len=1},
+  };
+
+  for_to(i, CFNS_SIZE) {
+    TelCFuncTable t = fns[i];
+    tel_register_cfunc(&result, t.key, t.len, t.func);
+  }
+  
+  return result;
+}
+
